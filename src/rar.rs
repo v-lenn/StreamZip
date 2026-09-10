@@ -1,6 +1,5 @@
 use crate::journal::{Journal, JournalFlusher};
 use crate::safety::is_cancelled;
-use crate::truncate::punch_sparse_hole;
 use crate::ui::ProgressState;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,9 +27,6 @@ pub fn extract_rar(
 
     let flusher = JournalFlusher::start();
     let mut last_save = Instant::now();
-    let is_single = vols.len() == 1;
-    let mut ext_bytes = 0u64;
-    let mut hole_off = 0u64;
 
     while let Some(header) = archive.read_header()? {
         if is_cancelled() {
@@ -40,7 +36,7 @@ pub fn extract_rar(
 
         let is_dir = header.entry().is_directory();
         let name = header.entry().filename.to_string_lossy().to_string();
-        let sz = header.entry().unpacked_size as u64;
+        let sz = header.entry().unpacked_size;
 
         if is_dir {
             fs::create_dir_all(out_dir.join(&name))?;
@@ -61,25 +57,13 @@ pub fn extract_rar(
         archive = header.extract_to(&dest)?;
         j.mark_done(&name);
 
-        ext_bytes += sz;
         state.inc_bytes(sz);
         state.inc_file_count();
         state.add_log(&format!("extracted: {}", name));
 
-        // save journal every 2s in background
         if last_save.elapsed() >= Duration::from_secs(2) {
             flusher.queue(j);
             last_save = Instant::now();
-        }
-
-        // for single rar, punch ntfs sparse hole to reclaim physical disk sectors every 256MB
-        if is_single && !keep && ext_bytes >= 256 * 1024 * 1024 {
-            if let Ok(true) = punch_sparse_hole(first, hole_off, ext_bytes) {
-                state.add_reclaimed(ext_bytes);
-                j.add_trunc(ext_bytes);
-                hole_off += ext_bytes;
-                ext_bytes = 0;
-            }
         }
     }
 

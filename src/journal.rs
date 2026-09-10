@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use std::thread::{self, JoinHandle};
@@ -33,6 +33,8 @@ impl Journal {
         let sz = meta.len();
         let mut buf = vec![0u8; 4096];
         let mut f = File::open(p)?;
+        let tail_pos = sz.saturating_sub(4096);
+        f.seek(SeekFrom::Start(tail_pos))?;
         let n = f.read(&mut buf)?;
 
         let mut crc = crc32fast::Hasher::new();
