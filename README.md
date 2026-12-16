@@ -1,136 +1,177 @@
-# ⚡ StreamZip (`strzip`)
+# StreamZip (`strzip`)
 
-> **Extract 150 GB+ (game) archives with limited disk space — zero double-space requirement.**  
-> *Streams archives into memory, extracts files safely, and reclaims consumed volume space on-the-fly.*
+StreamZip is a Windows-first archive downloader and extractor built for unpacking large multi-part releases (such as 100 GB+ games or media packs) when you do not have twice the drive space sitting free.
 
----
+Normally, unpacking a 100 GB archive leaves you temporarily holding both the 100 GB archive and the 100 GB extracted folder at the same time—requiring at least 200 GB of free space. StreamZip removes finished archive parts (or reclaims space inside standalone `.zip` files on Windows NTFS drives) as it unpacks, so you only need roughly enough room for the final unpacked files plus one active chunk.
 
-## 🎮 The Problem
+## Screenshots
 
-Usually, downloading and extracting a **100 GB – 150 GB game archive** requires at least **200 GB – 300 GB of free space**. For gamers with limited SSD storage, this double-space bottleneck forces agonizing file deletion or expensive storage upgrades.
+<!-- Upload the 8 captured screenshots from the screenshots folder and paste the GitHub image links below:
+- 01-gui-home-unpacker.png        : Desktop app landing screen with "How It Works" banner
+- 02-gui-links-preferences.png   : Links/pattern tab with Preferences drawer expanded
+- 03-gui-clipboard-links.png     : Automatic Clipboard Link detection and sorting
+- 08-gui-completed.png           : Completion view with space-freed telemetry and activity log
+- 04-gui-guide-faq.png           : Built-in plain-English Guide & FAQ page
+- 05-gui-cli-reference.png       : Built-in copyable CLI examples and flag reference
+- 06-tui-interactive.png         : Interactive Terminal UI launcher (--tui)
+- 07-tui-dashboard.png           : Live Terminal progress dashboard
+-->
 
-## 🚀 The Solution
-
-**StreamZip** treats archives as real-time streams. As multi-volume archive parts (`.part1.rar`, `.z01`, `.zip.001`) complete extraction, StreamZip **safely deletes consumed volume parts immediately**, keeping your disk footprint minimal throughout the process.
-
-```text
-  Traditional Extraction:   [ Archive (150GB) ] + [ Extracted Game (150GB) ] = 300 GB Free Space Needed ❌
-  StreamZip Extraction:     [ Archive Parts ] ──(Extract & Reclaim)──> [ Game ] = ~155 GB Free Space Needed ✅
-```
-
----
-
-## ✨ Features
-
-- ⚡ **Zero-Copy Streaming Decompression**: Pure Rust engine powered by `zip`, `flate2`, and `unrar`.
-- 📊 **Real-Time TUI Dashboard**: Modern `ratatui` terminal UI featuring live progress, write speeds (MB/s), ETA calculations, and disk space reclaimed metrics.
-- 🛡️ **Full Data Protection**:
-  - **Pre-Flight Payload Verification (`--verify-first`)**: Scans & verifies file payload CRC32 checksums before touching disk.
-  - **Zip-Slip Protection**: Prevents path traversal security vulnerabilities.
-  - **Non-Destructive Truncation**: Only reclaims source volume bytes *after* extracted output is verified and flushed.
-- 🔄 **Journaled Crash Recovery**: JSON-backed state journal (`.streamzip_journal_*.json`) tracks progress. If interrupted, run `strzip` again to resume right where you left off.
-- 🚀 **Max Speed Mode (`--no-log`)**: Bypasses per-file log formatting overhead to maximize NVMe/SSD write throughput on archives with 50,000+ tiny texture/shader files.
-- 💻 **One-Click PATH Installer**: Includes a double-clickable `install_to_path.bat` script for instant Windows command prompt setup.
+_Screenshots will be added right here once uploaded._
 
 ---
 
-## 🖥️ Terminal UI Preview
+## What Changed in This Update
 
-```text
- ┌─ Archive Info ────────────────────────────────────────────────────────────────────────┐
- │ ⚡ StreamZip v0.1.0  │  Archive: Cyberpunk2077.part1.rar  │  Mode: RAR                │
- └───────────────────────────────────────────────────────────────────────────────────────┘
- ┌─ Extraction Progress (ETA: 08:42) ────────────────────────────────────────────────────┐
- │ [####################--------------------] 52% (41,240.50 MB / 78,500.00 MB @ 82.4 MB/s)│
- └───────────────────────────────────────────────────────────────────────────────────────┘
- ┌─ Live Stats ──────────────────────────────────────────────────────────────────────────┐
- │ Status: Extracting...    │ Files: 12,410 │ Speed: 82.4 MB/s │ Reclaimed: 40,960.00 MB │
- └───────────────────────────────────────────────────────────────────────────────────────┘
- ┌─ Live Extraction Logs ────────────────────────────────────────────────────────────────┐
- │  • extracted: engine/shaders/cache/pbr_shader_042.bin                                 │
- │  • extracted: engine/textures/environment/city_wall_d.dds                             │
- └───────────────────────────────────────────────────────────────────────────────────────┘
- [Ctrl+C / Q] Safe Stop & Save Journal
-```
+StreamZip started as a terminal-only extractor. This update turns it into a full desktop app and automated multi-part downloader (~16,000 lines of new and updated Rust code across the engine, downloader, GUI, TUI, and safety layers):
+
+1. **Desktop App by Default (`--gui`)**: Double-clicking `strzip.exe` opens a custom-framed light desktop window with drag-and-drop support, smooth scrolling, spring-animated controls, live transfer sparklines, and a built-in plain-English **Guide, FAQ & Command Reference**.
+2. **Automated Multi-Part Downloader + Extract Pipeline**: Feed StreamZip a `.txt` list of direct links, links copied to your clipboard, or a numbered range pattern like `Pack.part{01..76}.rar`. It streams parts straight to disk in parallel, handles internet drops unattended, automatically stitches into extraction once downloads finish, and cleans up the downloaded archive parts afterward.
+3. **Resilient Background Downloading**: Downloads write to `<filename>.downloading` (zero full-file RAM buffering). If Wi-Fi drops, a connection resets, or a server throttles requests, StreamZip waits patiently with exponential backoff (`Retry-After` aware) and resumes from the exact byte via HTTP `Range` (`206 Partial Content`). Windows idle sleep is paused automatically while a job runs.
+4. **Full `.7z` & Split `.7z.001` Support**: Added a virtual concatenated multi-volume reader for `.7z` and `.7z.001` / `.7z.002` archives with per-volume tracking, pre-flight verification, and delete-as-you-go cleanup.
+5. **Safer Multi-Part RAR & NTFS ZIP Cleanup**: Multi-part `.rar` (`.part01.rar`, `.r00`) extraction deletes each finished earlier volume only after decompression advances cleanly past it. Standalone `.zip` files use Windows NTFS sparse hole-punching (`FSCTL_SET_ZERO_DATA`) to free compressed sectors immediately as each inner file is written and verified, without double-counting reclaimed space.
+6. **Interactive Terminal Launcher (`--tui`) & Shared Config**: Added a keyboard-driven terminal menu alongside the live `ratatui` progress dashboard, plus a button in both interfaces to switch seamlessly between Desktop Window and Terminal View. Preferences save automatically to your user `config.json` and apply across GUI, TUI, and CLI.
+7. **Windows Explorer Right-Click Integration**: Added `install_context_menu.bat` and `uninstall_context_menu.bat` (per-user registry, no administrator prompt needed) so you can right-click archives or `.txt` URL lists straight from Windows Explorer.
 
 ---
 
-## 📦 Installation
+## How Space-Saving Works
 
-### Option 1: Pre-Compiled Binary (For End Users)
+StreamZip adapts how it reclaims disk space based on the archive format:
 
-1. Download **`strzip-v0.1.0-windows-x64.zip`** from [GitHub Releases](https://github.com/v-lenn/StreamZip/releases).
-2. Unzip it anywhere (e.g. `C:\Tools\StreamZip\`).
-3. Double-click **`install_to_path.bat`** to automatically add `strzip` to your Windows User `PATH`.
-4. Open a **new** Command Prompt or PowerShell window and run `strzip` from anywhere!
+| Format | Examples | How Space Is Saved |
+|---|---|---|
+| Multi-part RAR | `Game.part01.rar`, `Game.r00` | Deletes each earlier volume as soon as extraction moves cleanly to later parts. |
+| Split 7-Zip | `Pack.7z.001`, `Pack.7z.002` | Deletes earlier `.7z.00N` parts as reads move forward across the stream. |
+| Single ZIP (Windows NTFS) | `Backup.zip` | Releases each file's compressed sectors on disk right after CRC check (`FSCTL_SET_ZERO_DATA`), then removes the empty shell at the end. |
+| Single solid RAR / 7z / Tarball | `Mod.rar`, `Archive.7z`, `Bundle.tar.gz` | Solid streams cannot safely discard front bytes mid-read; extracts normally, then deletes the source archive at the end. |
 
-### Option 2: Build from Source (For Developers)
+Note: Real-time `.zip` sector freeing requires an NTFS-formatted Windows drive. On exFAT or FAT32 drives (such as some USB flash drives), StreamZip still unpacks safely and deletes the `.zip` once extraction completes.
 
-```cmd
+---
+
+## Using StreamZip (Everyday Guide)
+
+### Desktop App
+
+Run `strzip.exe` to open the desktop window. You have three tabs under **Set up your unpack**:
+
+- **From Computer**: Drag and drop any `.rar`, `.zip`, `.7z`, `.tar.gz`, `.tgz`, or `.txt` URL file onto the window—or use **Choose Archive...** / **Choose Link List (.txt)**. For multi-part archives, pick Part 1 (`.part01.rar`, `.r00`, or `.7z.001`); StreamZip discovers and sorts the rest automatically.
+- **Clipboard Links**: Copy a batch of direct `http://` or `https://` download links in your browser, then switch to **Clipboard Links**. StreamZip pulls out valid URLs, strips duplicates, sorts part numbers in natural order, and shows a preview list before downloading.
+- **Links or Pattern**: Paste URLs directly (blank lines and `#` comments are ignored), attach a `.txt` file, or enter one brace range such as:
+  ```text
+  https://example.com/GamePack.part{01..24}.rar
+  ```
+  Leading zeros (`01`..`24` vs `1`..`24`) are preserved automatically.
+
+**Options on the main screen:**
+- **Where should files go?** Leave blank (`Automatic`) to extract cleanly into a subfolder next to your archive or download, or click **Browse...** to choose any drive/folder.
+- **Password (if locked)**: Optional password for encrypted `.rar`, `.zip`, or `.7z` archives.
+- **Check files for errors before unpacking**: Verifies archive integrity upfront before deleting any parts.
+- **Keep the original archive files afterward**: Disables auto-cleanup so downloaded parts and archives stay on disk alongside extracted files.
+- **Save progress checkpoint file**: Keeps the `.streamzip_journal_*.json` resume note after completion. Mid-run crash/pause recovery is always active even when this is left off.
+
+### Preferences, Terminal View & Guide
+
+From the top bar of the desktop window:
+- **How It Works**: Toggles a quick 3-step banner with a direct button to open the full **Guide, Features & Command Reference** page.
+- **Preferences**:
+  - **Default view when opening**: Choose whether double-clicking `strzip.exe` opens **Desktop Window** or **Terminal UI**.
+  - **Simultaneous downloads (1–16)**: Sets how many archive parts download in parallel (default `4`; CLI supports `1–64`).
+  - **Skip per-file log for max speed**: Hides individual file log lines during extraction to maximize throughput on archives containing tens of thousands of small files.
+  - **Default destination**: Save or clear a permanent default extraction folder.
+- **Terminal View**: Closes the GUI cleanly and launches the interactive Terminal UI in a console window (and pressing `G` in Terminal UI hops back to the Desktop Window and closes the console tab).
+
+### If Your Internet Drops or You Need to Stop
+
+- Downloaded parts stream to `<filename>.downloading` inside `<output>/.strzip_downloads` (or your custom `--download-dir`).
+- If the network drops out completely, workers pause cleanly (`Waiting for net...`) and resume automatically when connectivity returns using HTTP `Range` requests—picking up at the exact byte already saved on disk.
+- Clicking **Stop Safely** (or pressing `Q` / `Ctrl+C` in terminal mode) finishes active disk flushes and saves both `.downloading` partial files and the `.streamzip_journal_*.json` extraction checkpoint so running the same job again picks up where you left off.
+
+---
+
+## Installation
+
+### Option 1: Windows Pre-Built Release
+
+1. Download the release ZIP from [GitHub Releases](https://github.com/v-lenn/StreamZip/releases) and extract it to a permanent folder (for example, `C:\Tools\StreamZip\`).
+2. Double-click `strzip.exe` to launch the desktop window.
+3. Optional conveniences included in the folder:
+   - **`install_context_menu.bat`**: Adds right-click **Extract with StreamZip** (`.rar`, `.zip`, `.7z`, `.gz`, `.tgz`, `.001`) and **Download & Extract with StreamZip** (`.txt` URL lists) to Windows Explorer for your user account (no admin rights needed; on Windows 11, check *Show more options* or `Shift + Right-Click`). Run **`uninstall_context_menu.bat`** anytime to remove those entries.
+   - **`install_to_path.bat`**: Adds the folder to your Windows User `PATH` so you can run `strzip` from any PowerShell or Command Prompt window.
+
+### Option 2: Build from Source
+
+Requires the [Rust toolchain](https://rustup.rs/) (on Windows, with the MSVC build tools installed):
+
+```powershell
 git clone https://github.com/v-lenn/StreamZip.git
 cd StreamZip
-cargo install --path .
+cargo build --release
 ```
+
+The optimized binary will be written to `target\release\strzip.exe` (or run `cargo install --path .` to install `strzip` directly into Cargo's bin directory).
 
 ---
 
-## 💡 Usage & Command Line Options
+## Command-Line Usage (`strzip`)
 
-```cmd
-# Standard extraction with auto-deletion of completed volume parts
-strzip "D:\Downloads\Game.part1.rar"
+All preferences saved in the desktop app or interactive TUI also apply as defaults when using the command line, unless overridden by a flag.
 
-# Recommended for 100 GB+ Games (Pre-flight integrity check + max speed mode)
-strzip "D:\Downloads\Game.part1.rar" --verify-first --no-log
+```powershell
+# Unpack a multi-part archive (finds all parts automatically, deletes finished volumes)
+strzip "D:\Downloads\Game.part01.rar"
 
-# Extract with password
-strzip "D:\Downloads\ProtectedArchive.zip" -p "SecretPassword123"
+# Unpack a split 7z set into a specific drive folder with upfront integrity check
+strzip "D:\Downloads\Pack.7z.001" -o "E:\Games" --verify-first
 
-# Custom output folder
-strzip "archive.zip" -o "E:\Games\MyExtractedGame"
+# Download from a .txt file of links using 6 parallel streams, then extract and clean up
+strzip --urls links.txt -o "D:\Games" --concurrency 6
 
-# Keep original source files (normal extraction without deletion)
-strzip "archive.zip" --keep
+# Expand a numbered URL range automatically (preserves zero-padding)
+strzip --url-pattern "https://example.com/Pack.part{01..24}.rar"
+
+# Pull links straight from clipboard and disable per-file logging for peak SSD speed
+strzip --clipboard --verify-first --no-log
+
+# Keep downloaded parts and original archives instead of deleting them
+strzip "D:\Downloads\Archive.zip" --keep
+
+# Open the Interactive Terminal UI or force the Desktop GUI with a preloaded file
+strzip --tui
+strzip "D:\Downloads\Game.part01.rar" --gui
 ```
 
-### Options Reference
+### All CLI Options
 
 | Flag | Short | Description |
 |---|---|---|
-| `<ARCHIVE>` | | Path to main archive or first volume (`.part1.rar`, `.z01`, `.zip.001`, `.zip`) |
-| `--verify-first` | | Read & verify all file payload CRC32 checksums before extracting |
-| `--no-log` | | Disable per-file log viewport rendering for maximum SSD extraction throughput |
-| `-o, --output` | `-o` | Custom output directory path |
-| `-p, --password` | `-p` | Archive decryption password |
-| `-k, --keep` | `-k` | Do not delete source volume parts after extraction |
-| `--clean` | | Force-clear previous interrupted session journal and restart from scratch |
-| `--keep-journal` | | Retain JSON session journal file after successful extraction |
-| `--no-tui` | | Disable interactive Ratatui dashboard and use plain terminal text output |
+| `[ARCHIVE]` | | Local archive, first volume (`.part01.rar`, `.r00`, `.7z.001`), or dragged `.txt` URL list |
+| `--urls <FILE>` | | Download URLs listed one per line (ignores blank lines and `#` comments) |
+| `--url-pattern <PATTERN>` | | Expand numbered brace pattern (e.g. `https://example.com/File.part{01..76}.rar`) |
+| `--clipboard` | | Read `http://` / `https://` download links directly from the system clipboard |
+| `--download-dir <DIR>` | | Staging directory for downloaded parts (default: `<output>/.strzip_downloads`) |
+| `--concurrency <N>` | | Parallel download streams (`1–64`, default `4` or configured preference) |
+| `--output <DIR>` | `-o` | Destination folder for extracted files |
+| `--password <PASSWORD>` | `-p` | Password for encrypted archives |
+| `--verify-first` | | Verify archive integrity before starting extraction or deleting anything |
+| `--keep` | `-k` | Keep original archive files and downloaded parts afterward |
+| `--clean` | | Ignore previous resume journal and extract fresh from the beginning |
+| `--keep-journal` | | Keep `.streamzip_journal_*.json` file after successful extraction |
+| `--no-log` | | Disable per-file log output to maximize speed on archives with many small files |
+| `--no-tui` | | Disable full-screen terminal UI and print plain text progress lines |
+| `--gui` | | Launch the Desktop Window (optionally preloaded with an archive/URL source) |
+| `--tui` | | Launch the Interactive Terminal UI menu |
+| `--chunk-size <MB>` | `-c` | Legacy truncation step flag in MB (`default: 512`) |
+| `--config-path` | | Print the saved `config.json` path (creating defaults if absent) and exit |
+| `--help` | `-h` | Print CLI help |
+| `--version` | `-V` | Print version |
 
 ---
 
-## 🛠️ Architecture Overview
+## Safety & Troubleshooting
 
-StreamZip uses a multi-threaded async worker pipeline:
-
-```text
- ┌──────────────────────┐      ┌─────────────────────────┐      ┌─────────────────────┐
- │ Extraction Thread    │ ───> │ OS Disk Writes          │ ───> │ fsync / sync_data() │
- │ (Decompress Payload) │      │ (64 KB Aligned Buffers) │      └─────────────────────┘
- └──────────┬───────────┘      └─────────────────────────┘                 │
-            │                                                              ▼
-            │ (mpsc channel)                                       ┌─────────────────────┐
-            └────────────────────────────────────────────────────> │ Background Journal  │
-                                                                   │ Worker Thread (2s)  │
-                                                                   └─────────────────────┘
-```
-
-1. **Extraction Thread**: Decompresses archive contents in 64 KB streaming buffers directly to disk.
-2. **Data Durability**: Calls `sync_data()` per file to ensure data is written to physical media without triggering expensive filesystem metadata log commits.
-3. **Background Journal Flusher**: Offloads JSON serialization and disk updates to an async `std::sync::mpsc` background thread, executing time-throttled checkpoints every 2 seconds.
-
----
-
-## 📄 License
-
-Distributed under the [MIT License](LICENSE).
+- **Path Traversal & Windows Filename Checks**: Archive entries are sanitized before any directory or file is created—blocking `..` parent traversal, rooted/UNC paths, control characters, and reserved Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
+- **Pre-Flight Space Warnings**: Before downloading (via `HEAD` / `Range` probe `Content-Length` headers) and before extracting, StreamZip checks available free disk space and surfaces an early warning if space looks tight.
+- **Unpacking Crashed Mid-Way**: Re-run the exact same command or click start again on the same file/links without `--clean`; completed files and deleted volumes recorded in the journal are skipped automatically, and incomplete `.downloading` files resume cleanly.
+- **Why did `.part01.rar` disappear while unpacking?** That is delete-as-you-go working as intended once extraction reads past Volume 1. Turn on **Keep the original archive files afterward** (or pass `-k` / `--keep`) if you want to retain the source volumes.

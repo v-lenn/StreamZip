@@ -1,31 +1,86 @@
 mod archive;
+mod config;
+mod download;
+mod gui;
 mod journal;
+mod launcher;
+mod pipeline;
 mod rar;
 mod safety;
+mod sevenz;
 mod truncate;
 mod ui;
 mod volume;
 
-use clap::Parser;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use clap::{ArgGroup, Parser};
+use config::LaunchMode;
+use pipeline::{clean_path_display, ExecutionPlan, PlanSource};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use ui::{AppUi, ProgressState};
 
+fn parse_concurrency(s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| format!("invalid concurrency '{}': expected positive integer", s))?;
+    if n == 0 || n > 64 {
+        return Err("concurrency must be between 1 and 64".to_string());
+    }
+    Ok(n)
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "strzip",
     author,
     version,
-    about = "Streaming extractor with delete-as-you-go disk space optimization"
+    about = "Streaming extractor with delete-as-you-go disk space optimization",
+    group(
+        ArgGroup::new("input")
+            .required(true)
+            .multiple(true)
+            .args(["archive", "urls", "url_pattern", "clipboard", "config_path", "gui", "tui"])
+    )
 )]
 struct Args {
-    /// path to main archive or first volume file
-    #[arg(required = true)]
-    archive: PathBuf,
+    /// path to main archive, first volume, or dragged .txt URL list
+    #[arg(conflicts_with_all = ["urls", "url_pattern", "clipboard", "config_path", "tui"])]
+    archive: Option<PathBuf>,
+
+    /// path to a text file containing download URLs (one per line, ignoring blank lines and # comments)
+    #[arg(long, value_name = "FILE")]
+    urls: Option<PathBuf>,
+
+    /// numbered URL pattern to download (e.g. "https://example.com/File.part{01..76}.rar")
+    #[arg(long, value_name = "PATTERN")]
+    url_pattern: Option<String>,
+
+    /// grab HTTP/HTTPS download links from the system clipboard
+    #[arg(long)]
+    clipboard: bool,
+
+    /// print the user config file path (initializing defaults if absent) and exit
+    #[arg(long)]
+    config_path: bool,
+
+    /// launch the StreamZip desktop GUI (optionally preloading an archive/URLs input)
+    #[arg(long, conflicts_with = "tui")]
+    gui: bool,
+
+    /// force the interactive terminal launcher
+    #[arg(long, conflicts_with_all = ["gui", "archive", "urls", "url_pattern", "clipboard", "config_path"])]
+    tui: bool,
+
+    /// directory for downloaded archive parts (defaults to <output>/.strzip_downloads)
+    #[arg(long, value_name = "DIR")]
+    download_dir: Option<PathBuf>,
+
+    /// number of parallel downloads (defaults to config value or 4)
+    #[arg(long, value_name = "N", value_parser = parse_concurrency)]
+    concurrency: Option<usize>,
 
     /// chunk size in MB for truncation
     #[arg(short = 'c', long, default_value_t = 512)]
@@ -35,215 +90,126 @@ struct Args {
     #[arg(short = 'p', long)]
     password: Option<String>,
 
-    /// output directory (defaults to parent_dir/archive_basename)
+    /// output directory (defaults to configured default_output_dir or parent_dir/archive_basename)
     #[arg(short = 'o', long)]
     output: Option<PathBuf>,
 
     /// verify integrity before starting extraction
-    #[arg(long, default_value_t = false)]
+    #[arg(long)]
     verify_first: bool,
 
     /// keep archive files (do not delete while extracting)
-    #[arg(short = 'k', long, default_value_t = false)]
+    #[arg(short = 'k', long)]
     keep: bool,
 
     /// ignore previous session journal and force fresh start from scratch
-    #[arg(long, default_value_t = false)]
+    #[arg(long)]
     clean: bool,
 
     /// keep journal file after successful extraction
-    #[arg(long, default_value_t = false)]
+    #[arg(long)]
     keep_journal: bool,
 
     /// disable live per-file logging to maximize extraction speed on archives with thousands of small files
-    #[arg(long, default_value_t = false)]
+    #[arg(long)]
     no_log: bool,
 
     /// disable full TUI dashboard and use plain terminal text
-    #[arg(long, default_value_t = false)]
+    #[arg(long)]
     no_tui: bool,
 }
 
-fn clean_path_display(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        stripped.to_string()
-    } else {
-        s.to_string()
+fn spawn_ui_thread(state: &Arc<ProgressState>, no_tui: bool) -> Option<thread::JoinHandle<()>> {
+    if no_tui {
+        return None;
     }
+    let state_clone = Arc::clone(state);
+    Some(thread::spawn(move || {
+        if let Ok(mut ui) = AppUi::new() {
+            while !state_clone.is_finished.load(Ordering::Relaxed) && !safety::is_cancelled() {
+                let _ = ui.render(&state_clone);
+                if ui.handle_events() {
+                    safety::CANCELLED.store(true, Ordering::SeqCst);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            ui.restore();
+        }
+    }))
 }
 
-fn detect_format_by_magic(p: &Path) -> Option<String> {
-    if let Ok(mut f) = std::fs::File::open(p) {
-        let mut buf = [0u8; 8];
-        let n = f.read(&mut buf).unwrap_or(0);
-        if n >= 4 {
-            // zip: PK\x03\x04
-            if buf[0] == 0x50 && buf[1] == 0x4B && buf[2] == 0x03 && buf[3] == 0x04 {
-                return Some("ZIP".to_string());
-            }
-            // rar4/rar5: Rar! (0x52 0x61 0x72 0x21)
-            if buf[0] == 0x52 && buf[1] == 0x61 && buf[2] == 0x72 && buf[3] == 0x21 {
-                return Some("RAR".to_string());
-            }
-            // 7z: 7z\xBC\xAF
-            if buf[0] == 0x37 && buf[1] == 0x7A && buf[2] == 0xBC && buf[3] == 0xAF {
-                return Some("7Z".to_string());
-            }
-            // tar.gz / gzip: \x1f\x8b
-            if buf[0] == 0x1F && buf[1] == 0x8B {
-                return Some("GZIP".to_string());
-            }
-            eprintln!(
-                "unknown magic bytes: {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X}",
-                buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if safety::TUI_ACTIVE.swap(false, Ordering::SeqCst) {
+            let _ = crossterm::terminal::disable_raw_mode();
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::LeaveAlternateScreen
             );
         }
-    }
-    None
+        default_hook(info);
+    }));
 }
 
-fn main() -> anyhow::Result<()> {
-    safety::install_signal_handler();
+fn build_plan_from_args(args: Args, cfg: &config::AppConfig) -> ExecutionPlan {
+    let concurrency = args
+        .concurrency
+        .or(cfg.default_concurrency)
+        .unwrap_or(4);
+    let verify_first = args.verify_first || cfg.default_verify_first;
+    let no_log = args.no_log || cfg.default_no_log;
+    let keep = args.keep || cfg.default_keep;
 
-    let args = Args::parse();
-    let archive_path = args.archive.canonicalize().unwrap_or(args.archive);
-
-    if !archive_path.exists() {
-        anyhow::bail!("archive file does not exist: {:?}", archive_path);
-    }
-
-    let vols = volume::discover_volumes(&archive_path)?;
-
-    let fname = archive_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("extracted");
-    let base_folder = volume::robust_basename_split(fname);
-
-    let out_dir = match args.output {
-        Some(d) => d,
-        None => {
-            let parent = archive_path.parent().unwrap_or_else(|| Path::new("."));
-            parent.join(&base_folder)
+    let source = if args.urls.is_some() || args.url_pattern.is_some() || args.clipboard {
+        PlanSource::Download {
+            urls_file: args.urls,
+            url_pattern: args.url_pattern,
+            inline_urls: Vec::new(),
+            read_clipboard: args.clipboard,
         }
-    };
-
-    std::fs::create_dir_all(&out_dir)?;
-
-    let fname_lower = fname.to_lowercase();
-    let magic_fmt = detect_format_by_magic(&archive_path);
-
-    let is_rar = match magic_fmt.as_deref() {
-        Some("RAR") => true,
-        Some("ZIP") => false,
-        _ => {
-            fname_lower.ends_with(".rar")
-                || fname_lower.contains(".part")
-                || vols.iter().any(|v| {
-                    let s = v.to_string_lossy().to_lowercase();
-                    s.ends_with(".rar") || s.contains(".r0") || s.contains(".r1")
-                })
-        }
-    };
-
-    let is_tar_gz = fname_lower.ends_with(".tar.gz") || fname_lower.ends_with(".tgz");
-
-    let mode_str = if is_rar {
-        "RAR"
-    } else if is_tar_gz {
-        "TAR.GZ"
-    } else {
-        "ZIP"
-    };
-
-    let total_sz: u64 = vols
-        .iter()
-        .filter_map(|v| std::fs::metadata(v).ok().map(|m| m.len()))
-        .sum();
-
-    let _ = safety::check_space(&out_dir, total_sz);
-
-    let state = Arc::new(ProgressState::new(
-        fname.to_string(),
-        mode_str.to_string(),
-        total_sz,
-        args.no_log,
-    ));
-
-    let ui_thread = if !args.no_tui {
-        let state_clone = Arc::clone(&state);
-        Some(thread::spawn(move || {
-            if let Ok(mut ui) = AppUi::new() {
-                while !state_clone.is_finished.load(Ordering::Relaxed) && !safety::is_cancelled() {
-                    let _ = ui.render(&state_clone);
-                    if ui.handle_events() {
-                        safety::CANCELLED.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-                ui.restore();
+    } else if let Some(arch) = args.archive {
+        if download::looks_like_url_list_file(&arch) {
+            PlanSource::Download {
+                urls_file: Some(arch),
+                url_pattern: None,
+                inline_urls: Vec::new(),
+                read_clipboard: false,
             }
-        }))
-    } else {
-        println!("⚡ StreamZip v{}", env!("CARGO_PKG_VERSION"));
-        println!("archive: {:?}", fname);
-        println!("found {} volume(s)", vols.len());
-        println!("mode: {}", mode_str);
-        None
-    };
-
-    if args.clean {
-        let jpath = journal::Journal::get_jpath(&archive_path);
-        if jpath.exists() {
-            let _ = std::fs::remove_file(&jpath);
-            state.add_log("cleaned previous journal session");
-        }
-    }
-
-    if args.verify_first {
-        state.set_status("Verifying...");
-        state.add_log("running pre-flight verification scan...");
-        if is_rar {
-            safety::verify_rar(&archive_path)?;
-            state.add_log("pre-flight rar verification passed OK");
         } else {
-            safety::verify_zip(&archive_path)?;
-            state.add_log("pre-flight zip verification passed OK");
+            PlanSource::LocalArchive(arch)
         }
-    }
-
-    state.set_status("Extracting...");
-
-    let mut j = journal::Journal::load_or_create(&archive_path)?;
-    if !args.clean && !j.extracted.is_empty() {
-        state.add_log(&format!(
-            "resuming previous session ({} files done)",
-            j.extracted.len()
-        ));
-    }
-
-    let chunk_bytes = args.chunk_size * 1024 * 1024;
-    let pass = args.password.as_deref();
-
-    let res = if is_rar {
-        rar::extract_rar(&vols, &out_dir, pass, &mut j, &state, args.keep)
-    } else if is_tar_gz {
-        archive::extract_tar_gz(&archive_path, &out_dir, &mut j, &state, args.keep)
-    } else if vols.len() > 1 {
-        archive::extract_zip_multi(&vols, &out_dir, pass, &mut j, &state, args.keep)
     } else {
-        archive::extract_zip_single(
-            &archive_path,
-            &out_dir,
-            pass,
-            chunk_bytes,
-            &mut j,
-            &state,
-            args.keep,
-        )
+        unreachable!("clap enforces at least one input source");
     };
+
+    ExecutionPlan {
+        source,
+        output: args.output,
+        download_dir: args.download_dir,
+        concurrency,
+        chunk_size: args.chunk_size,
+        password: args.password,
+        verify_first,
+        keep,
+        clean: args.clean,
+        keep_journal: args.keep_journal,
+        no_log,
+        no_tui: args.no_tui,
+    }
+}
+
+fn execute_plan(plan: ExecutionPlan, cfg: &config::AppConfig) -> anyhow::Result<bool> {
+    let state = Arc::new(ProgressState::new(
+        String::new(),
+        String::from("STARTING"),
+        0,
+        plan.no_log,
+    ));
+    let ui_thread = spawn_ui_thread(&state, plan.no_tui);
+
+    let res = pipeline::run_with_shared_state(&plan, cfg, Arc::clone(&state), plan.no_tui);
 
     state.is_finished.store(true, Ordering::Relaxed);
     if let Some(t) = ui_thread {
@@ -251,27 +217,276 @@ fn main() -> anyhow::Result<()> {
     }
 
     match res {
-        Ok(_) => {
-            if !args.keep_journal {
-                j.cleanup()?;
-            }
-            let display_out = clean_path_display(&out_dir);
-            let files_cnt = state.file_count.load(Ordering::Relaxed);
-            let reclaimed = state.reclaimed_bytes.load(Ordering::Relaxed) as f64 / 1_048_576.0;
+        Ok(summary) => {
+            let display_out = clean_path_display(&summary.output_dir);
+            let reclaimed = summary.reclaimed_bytes as f64 / 1_048_576.0;
 
             println!("\n=======================================================");
             println!(" 🎉 EXTRACTION COMPLETE");
             println!("=======================================================");
             println!(" 📁 Output Folder : {}", display_out);
-            println!(" 📄 Files Count   : {}", files_cnt);
+            println!(" 📄 Files Count   : {}", summary.files_count);
             println!(" 🗑️ Disk Reclaimed: {:.2} MB", reclaimed);
+            if let Some(kept) = summary.kept_download_dir {
+                println!(" 📦 Downloaded    : {}", clean_path_display(&kept));
+            }
             println!("=======================================================\n");
+            Ok(true)
         }
         Err(e) => {
-            eprintln!("❌ Extraction stopped: {}", e);
-            std::process::exit(1);
+            eprintln!("❌ Operation stopped: {}", e);
+            Ok(false)
         }
     }
+}
 
-    Ok(())
+fn run_interactive_terminal(cfg: &mut config::AppConfig) -> anyhow::Result<bool> {
+    safety::ensure_interactive_console_attached("StreamZip — Interactive TUI");
+    match launcher::run_interactive(cfg)? {
+        launcher::InteractiveOutcome::Exit => {
+            safety::suppress_exit_pause();
+            Ok(true)
+        }
+        launcher::InteractiveOutcome::OpenGui => {
+            safety::spawn_detached_gui_process()?;
+            safety::suppress_exit_pause();
+            Ok(true)
+        }
+        launcher::InteractiveOutcome::Run(req) => {
+            let source = match req.selection {
+                launcher::LaunchSelection::Archive(p) => PlanSource::LocalArchive(p),
+                launcher::LaunchSelection::Download {
+                    urls_file,
+                    url_pattern,
+                    inline_urls,
+                } => PlanSource::Download {
+                    urls_file,
+                    url_pattern,
+                    inline_urls,
+                    read_clipboard: false,
+                },
+            };
+            let plan = ExecutionPlan {
+                source,
+                output: req.output,
+                download_dir: None,
+                concurrency: req.concurrency,
+                chunk_size: 512,
+                password: req.password,
+                verify_first: req.verify_first,
+                keep: req.keep,
+                clean: false,
+                keep_journal: false,
+                no_log: req.no_log,
+                no_tui: false,
+            };
+            execute_plan(plan, cfg)
+        }
+    }
+}
+
+fn run_main() -> anyhow::Result<bool> {
+    let mut cfg = config::AppConfig::load();
+
+    // Launch configured default experience when invoked with no arguments (e.g. double-clicking strzip.exe)
+    if std::env::args_os().len() <= 1 {
+        return match cfg.default_launch_mode {
+            LaunchMode::Gui => {
+                if safety::is_standalone_console() && safety::spawn_detached_gui_process().is_ok() {
+                    safety::suppress_exit_pause();
+                    return Ok(true);
+                }
+                safety::detach_standalone_console_for_gui();
+                gui::run_gui(gui::GuiBootOptions::default(), cfg)?;
+                Ok(true)
+            }
+            LaunchMode::Tui => run_interactive_terminal(&mut cfg),
+        };
+    }
+
+    let args = Args::parse();
+    if args.config_path {
+        let path = config::AppConfig::config_path()
+            .ok_or_else(|| anyhow::anyhow!("could not determine user config path"))?;
+        if !path.exists() {
+            cfg.save_to(&path)?;
+        }
+        println!("{}", clean_path_display(&path));
+        return Ok(true);
+    }
+
+    if args.tui {
+        return run_interactive_terminal(&mut cfg);
+    }
+
+    if args.gui {
+        let opts = gui::GuiBootOptions {
+            initial_archive: args.archive,
+            initial_urls_file: args.urls,
+            initial_url_pattern: args.url_pattern,
+            initial_clipboard: args.clipboard,
+        };
+        safety::detach_standalone_console_for_gui();
+        gui::run_gui(opts, cfg)?;
+        return Ok(true);
+    }
+
+    let plan = build_plan_from_args(args, &cfg);
+    execute_plan(plan, &cfg)
+}
+
+fn main() {
+    safety::install_signal_handler();
+    install_panic_hook();
+    let _keep_awake = safety::KeepAwakeGuard::acquire();
+
+    let ok = match run_main() {
+        Ok(success) => success,
+        Err(e) => {
+            eprintln!("❌ Error: {}", e);
+            false
+        }
+    };
+
+    safety::pause_if_standalone_console();
+    if !ok {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pipeline::{detect_archive_kind, resolve_output_dir, ArchiveKind};
+    use std::path::Path;
+
+    #[test]
+    fn test_cli_arg_validation() {
+        assert!(Args::try_parse_from(["strzip", "game.part1.rar"]).is_ok());
+        assert!(Args::try_parse_from(["strzip", "--urls", "links.txt"]).is_ok());
+        assert!(Args::try_parse_from(["strzip", "--clipboard"]).is_ok());
+        assert!(Args::try_parse_from(["strzip", "--config-path"]).is_ok());
+        assert!(Args::try_parse_from(["strzip", "--gui"]).is_ok());
+        assert!(Args::try_parse_from(["strzip", "--tui"]).is_ok());
+        assert!(Args::try_parse_from(["strzip", "game.part1.rar", "--gui"]).is_ok());
+        assert!(Args::try_parse_from(["strzip", "--urls", "links.txt", "--gui"]).is_ok());
+        assert!(
+            Args::try_parse_from(["strzip", "--url-pattern", "https://ex.com/f{01..02}.rar"])
+                .is_ok()
+        );
+        assert!(Args::try_parse_from([
+            "strzip",
+            "--urls",
+            "links.txt",
+            "--url-pattern",
+            "https://ex.com/f{01..02}.rar",
+            "--clipboard",
+            "--concurrency",
+            "6",
+            "--download-dir",
+            "dl"
+        ])
+        .is_ok());
+
+        // Missing source
+        assert!(Args::try_parse_from(["strzip"]).is_err());
+        // Mutually exclusive flags
+        assert!(Args::try_parse_from(["strzip", "--gui", "--tui"]).is_err());
+        assert!(Args::try_parse_from(["strzip", "game.rar", "--tui"]).is_err());
+        assert!(Args::try_parse_from(["strzip", "game.rar", "--urls", "links.txt"]).is_err());
+        assert!(Args::try_parse_from(["strzip", "game.rar", "--clipboard"]).is_err());
+        assert!(Args::try_parse_from([
+            "strzip",
+            "game.rar",
+            "--url-pattern",
+            "https://ex.com/f{01..02}.rar"
+        ])
+        .is_err());
+        // Invalid concurrency
+        assert!(
+            Args::try_parse_from(["strzip", "--urls", "links.txt", "--concurrency", "0"]).is_err()
+        );
+    }
+
+    #[test]
+    fn test_clean_path_display_unc_and_local() {
+        assert_eq!(
+            clean_path_display(Path::new(r"\\?\C:\Games\Test")),
+            r"C:\Games\Test"
+        );
+        assert_eq!(
+            clean_path_display(Path::new(r"\\?\UNC\server\share\Game")),
+            r"\\server\share\Game"
+        );
+    }
+
+    #[test]
+    fn test_detect_archive_kind_7z_and_avoids_dir_false_positives() {
+        let vols = vec![PathBuf::from(r"C:\temp\backup.r01\my.part1.tar.gz")];
+        let kind = detect_archive_kind(
+            Path::new(r"C:\temp\backup.r01\my.part1.tar.gz"),
+            "my.part1.tar.gz",
+            &vols,
+        );
+        assert_eq!(kind, ArchiveKind::TarGz);
+
+        let zip_vols = vec![PathBuf::from(r"C:\temp\backup.r01\game.zip")];
+        assert_eq!(
+            detect_archive_kind(
+                Path::new(r"C:\temp\backup.r01\game.zip"),
+                "game.zip",
+                &zip_vols,
+            ),
+            ArchiveKind::Zip
+        );
+
+        let sz_vols = vec![PathBuf::from(r"C:\temp\backup.r01\Game.7z.001")];
+        assert_eq!(
+            detect_archive_kind(
+                Path::new(r"C:\temp\backup.r01\Game.7z.001"),
+                "Game.7z.001",
+                &sz_vols,
+            ),
+            ArchiveKind::SevenZip
+        );
+    }
+
+    #[test]
+    fn test_build_plan_detects_dragged_url_file_and_applies_config() {
+        let dir = std::env::temp_dir().join("strzip_test_drag_plan");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let txt = dir.join("links.txt");
+        std::fs::write(&txt, "https://example.com/File.part01.rar\n").unwrap();
+
+        let args = Args::try_parse_from(["strzip", txt.to_str().unwrap()]).unwrap();
+        let cfg = config::AppConfig {
+            default_launch_mode: LaunchMode::Gui,
+            default_output_dir: Some(PathBuf::from(r"E:\Games")),
+            last_output_dir: None,
+            default_concurrency: Some(8),
+            default_verify_first: true,
+            default_no_log: true,
+            default_keep: false,
+        };
+
+        let plan = build_plan_from_args(args, &cfg);
+        assert!(matches!(
+            plan.source,
+            PlanSource::Download {
+                urls_file: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(plan.concurrency, 8);
+        assert!(plan.verify_first);
+        assert!(plan.no_log);
+        assert!(!plan.keep);
+
+        let out = resolve_output_dir(plan.output, &cfg, Path::new("."), "File");
+        assert_eq!(out, PathBuf::from(r"E:\Games\File"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

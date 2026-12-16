@@ -15,6 +15,7 @@ zip = "2.1"
 tar = "0.4"
 flate2 = "1.0"
 unrar = "0.5"
+unrar_sys = "0.5.8"
 indicatif = "0.17"
 regex = "1.10"
 anyhow = "1.0"
@@ -26,9 +27,20 @@ chrono = { version = "0.4", features = ["serde"] }
 fs2 = "0.4"
 ratatui = "0.26"
 crossterm = "0.27"
+iced = { version = "0.14", features = ["tokio", "canvas", "advanced"] }
+rfd = "0.17"
+sevenz-rust2 = { version = "=0.20.0", default-features = false, features = ["aes256", "bzip2", "ppmd", "deflate", "zstd", "util"] }
+arboard = { version = "3.7", default-features = false }
+directories = "6.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "stream"] }
+tokio = { version = "1.0", features = ["rt-multi-thread", "sync", "time", "macros"] }
+url = "2.5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Power", "Win32_System_Threading"] }
+
+[dev-dependencies]
+sevenz-rust2 = { version = "=0.20.0", default-features = false, features = ["compress"] }
 
 [profile.release]
 opt-level = 3

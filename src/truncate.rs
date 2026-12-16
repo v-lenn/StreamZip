@@ -16,8 +16,8 @@ impl SparsePuncher {
         let handle = file.as_raw_handle() as _;
         let mut ret_bytes = 0u32;
 
-        // mark as sparse file
-        unsafe {
+        // Mark file as sparse; fail if filesystem (e.g. FAT32/exFAT) does not support sparse files.
+        let res = unsafe {
             windows_sys::Win32::System::IO::DeviceIoControl(
                 handle,
                 windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE,
@@ -27,7 +27,10 @@ impl SparsePuncher {
                 0,
                 &mut ret_bytes,
                 std::ptr::null_mut(),
-            );
+            )
+        };
+        if res == 0 {
+            return Err(std::io::Error::last_os_error());
         }
 
         Ok(Self { file })
@@ -38,19 +41,29 @@ impl SparsePuncher {
         Ok(Self {})
     }
 
-    // zero out sectors
+    // Zero out sectors to reclaim sparse clusters on NTFS
     #[cfg(windows)]
     pub fn punch(&self, off: u64, len: u64) -> std::io::Result<bool> {
         if len == 0 {
             return Ok(false);
         }
 
+        let end = off.checked_add(len).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "sparse punch range overflow")
+        })?;
+        let file_offset = i64::try_from(off).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "sparse offset exceeds i64")
+        })?;
+        let beyond_final_zero = i64::try_from(end).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "sparse end exceeds i64")
+        })?;
+
         let handle = self.file.as_raw_handle() as _;
         let mut ret_bytes = 0u32;
 
         let info = windows_sys::Win32::System::Ioctl::FILE_ZERO_DATA_INFORMATION {
-            FileOffset: off as i64,
-            BeyondFinalZero: (off + len) as i64,
+            FileOffset: file_offset,
+            BeyondFinalZero: beyond_final_zero,
         };
 
         let res = unsafe {
@@ -58,7 +71,8 @@ impl SparsePuncher {
                 handle,
                 windows_sys::Win32::System::Ioctl::FSCTL_SET_ZERO_DATA,
                 &info as *const _ as *const _,
-                std::mem::size_of::<windows_sys::Win32::System::Ioctl::FILE_ZERO_DATA_INFORMATION>() as u32,
+                std::mem::size_of::<windows_sys::Win32::System::Ioctl::FILE_ZERO_DATA_INFORMATION>()
+                    as u32,
                 std::ptr::null_mut(),
                 0,
                 &mut ret_bytes,
@@ -66,7 +80,11 @@ impl SparsePuncher {
             )
         };
 
-        Ok(res != 0)
+        if res == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        Ok(true)
     }
 
     #[cfg(not(windows))]
@@ -94,6 +112,7 @@ mod tests {
         let puncher = SparsePuncher::open(&test_file).unwrap();
         let res = puncher.punch(0, 512 * 1024);
         assert!(res.is_ok());
+        assert!(puncher.punch(u64::MAX - 10, 100).is_err());
 
         drop(puncher);
         let _ = std::fs::remove_file(&test_file);

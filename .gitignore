@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# StreamZip staging and session journal files
+.streamzip_journal_*
+*.strzip.journal.json
+.strzip_downloads/
+
+# Standalone copied binary in repo root (from install_to_path / install_context_menu scripts)
+/strzip.exe
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

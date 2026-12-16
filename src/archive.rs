@@ -4,11 +4,13 @@ use crate::truncate::SparsePuncher;
 use crate::ui::ProgressState;
 use flate2::read::GzDecoder;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tar::Archive as TarArchive;
 use zip::ZipArchive;
+
+const IO_BUF_SIZE: usize = 256 * 1024;
 
 pub fn extract_zip_single(
     p: &Path,
@@ -19,8 +21,21 @@ pub fn extract_zip_single(
     state: &ProgressState,
     keep: bool,
 ) -> anyhow::Result<()> {
+    extract_zip_single_scoped(p, out_dir, password, j, state, keep, None)
+}
+
+fn extract_zip_single_scoped(
+    p: &Path,
+    out_dir: &Path,
+    password: Option<&str>,
+    j: &mut Journal,
+    state: &ProgressState,
+    keep: bool,
+    key_prefix: Option<&str>,
+) -> anyhow::Result<()> {
     let f = File::open(p)?;
-    let mut zip = ZipArchive::new(f)?;
+    let reader = BufReader::with_capacity(IO_BUF_SIZE, f);
+    let mut zip = ZipArchive::new(reader)?;
     let total_entries = zip.len();
 
     let puncher = if !keep {
@@ -31,10 +46,12 @@ pub fn extract_zip_single(
 
     let flusher = JournalFlusher::start();
     let mut last_save = Instant::now();
+    let mut buf = vec![0u8; IO_BUF_SIZE];
 
     for i in 0..total_entries {
         if is_cancelled() {
-            flusher.queue(j);
+            flusher.finish();
+            j.save()?;
             anyhow::bail!("extraction cancelled by user");
         }
 
@@ -46,20 +63,31 @@ pub fn extract_zip_single(
 
         let name = entry.name().to_string();
         if name.ends_with('/') || name.ends_with('\\') {
-            if let Some(clean_dir) = sanitize_entry_path(&name) {
-                fs::create_dir_all(out_dir.join(clean_dir))?;
+            match sanitize_entry_path(&name) {
+                Some(clean_dir) => fs::create_dir_all(out_dir.join(clean_dir))?,
+                None if !state.no_log => {
+                    state.add_log(&format!("skipped unsafe zip-slip dir: {}", name));
+                }
+                None => {}
             }
             continue;
         }
 
-        if j.is_done(&name) {
+        let journal_key = match key_prefix {
+            Some(prefix) => format!("{}::{}", prefix, name),
+            None => name.clone(),
+        };
+
+        if j.is_done(&journal_key) {
             continue;
         }
 
         let clean_rel = match sanitize_entry_path(&name) {
             Some(path) => path,
             None => {
-                state.add_log(&format!("skipped unsafe zip-slip entry: {}", name));
+                if !state.no_log {
+                    state.add_log(&format!("skipped unsafe zip-slip entry: {}", name));
+                }
                 continue;
             }
         };
@@ -73,13 +101,12 @@ pub fn extract_zip_single(
         let data_start = entry.data_start();
         let compressed_sz = entry.compressed_size();
 
-        let mut out_file = OpenOptions::new()
+        let out_file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&out_path)?;
-
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, out_file);
         let mut hasher = crc32fast::Hasher::new();
 
         loop {
@@ -87,12 +114,16 @@ pub fn extract_zip_single(
             if n == 0 {
                 break;
             }
-            out_file.write_all(&buf[..n])?;
+            writer.write_all(&buf[..n])?;
             hasher.update(&buf[..n]);
             state.inc_bytes(n as u64);
         }
 
-        let _ = out_file.sync_data();
+        writer.flush()?;
+        let out_file = writer
+            .into_inner()
+            .map_err(|e| anyhow::anyhow!("flush failed for {}: {}", name, e.error()))?;
+        out_file.sync_data()?;
 
         if exp_crc != 0 && hasher.finalize() != exp_crc {
             anyhow::bail!("crc check failed for file: {}", name);
@@ -100,9 +131,11 @@ pub fn extract_zip_single(
 
         drop(entry);
 
-        j.mark_done(&name);
+        j.mark_done(&journal_key);
         state.inc_file_count();
-        state.add_log(&format!("extracted: {}", name));
+        if !state.no_log {
+            state.add_log(&format!("extracted: {}", name));
+        }
 
         // punch sparse hole
         if let Some(ref pnr) = puncher {
@@ -114,7 +147,7 @@ pub fn extract_zip_single(
             }
         }
 
-        if last_save.elapsed() >= Duration::from_secs(2) || i == total_entries - 1 {
+        if last_save.elapsed() >= Duration::from_secs(2) || i + 1 == total_entries {
             flusher.queue(j);
             last_save = Instant::now();
         }
@@ -127,10 +160,10 @@ pub fn extract_zip_single(
     drop(puncher);
 
     if !keep && p.exists() {
-        if let Ok(meta) = fs::metadata(p) {
-            state.add_reclaimed(meta.len());
+        let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(p).is_ok() {
+            state.add_reclaimed(sz.saturating_sub(j.truncated));
         }
-        let _ = fs::remove_file(p);
     }
 
     Ok(())
@@ -150,21 +183,43 @@ pub fn extract_zip_multi(
             anyhow::bail!("extraction cancelled");
         }
 
-        if !vol.exists() {
+        if j.is_vol_deleted(vol) || !vol.exists() {
             continue;
         }
 
-        let res = extract_zip_single(vol, out_dir, password, 0, j, state, true);
+        let vol_name = vol
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vol")
+            .to_string();
+
+        let res = extract_zip_single_scoped(
+            vol,
+            out_dir,
+            password,
+            j,
+            state,
+            true,
+            Some(&vol_name),
+        );
         if let Err(e) = res {
-            state.add_log(&format!("error extracting volume {:?}: {}", vol.file_name().unwrap_or_default(), e));
-            return Err(e);
+            let lower = vol_name.to_ascii_lowercase();
+            let err_msg = if lower.contains(".z0") || lower.contains(".zip.0") {
+                format!(
+                    "error extracting volume {} ({}). Note: multi-disk split ZIPs (.z01/.zip.001) are not supported by the ZIP backend; re-pack as .partXX.rar or standalone ZIPs",
+                    vol_name, e
+                )
+            } else {
+                format!("error extracting volume {}: {}", vol_name, e)
+            };
+            state.add_log(&err_msg);
+            anyhow::bail!("{}", err_msg);
         }
 
         if !keep && idx < vols.len() - 1 {
-            if let Ok(meta) = fs::metadata(vol) {
-                state.add_reclaimed(meta.len());
-            }
+            let sz = fs::metadata(vol).map(|m| m.len()).unwrap_or(0);
             if fs::remove_file(vol).is_ok() {
+                state.add_reclaimed(sz);
                 j.add_deleted_vol(vol);
                 j.save()?;
             }
@@ -174,14 +229,16 @@ pub fn extract_zip_multi(
     if !keep {
         if let Some(last) = vols.last() {
             if last.exists() {
-                if let Ok(meta) = fs::metadata(last) {
-                    state.add_reclaimed(meta.len());
+                let sz = fs::metadata(last).map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(last).is_ok() {
+                    state.add_reclaimed(sz);
+                    j.add_deleted_vol(last);
                 }
-                let _ = fs::remove_file(last);
             }
         }
     }
 
+    j.save()?;
     Ok(())
 }
 
@@ -193,7 +250,8 @@ pub fn extract_tar_gz(
     keep: bool,
 ) -> anyhow::Result<()> {
     let f = File::open(p)?;
-    let gz = GzDecoder::new(f);
+    let reader = BufReader::with_capacity(IO_BUF_SIZE, f);
+    let gz = GzDecoder::new(reader);
     let mut tar = TarArchive::new(gz);
 
     for entry in tar.entries()? {
@@ -206,25 +264,40 @@ pub fn extract_tar_gz(
         let path = entry.path()?.to_path_buf();
         let name = path.to_string_lossy().to_string();
 
+        if sanitize_entry_path(&name).is_none() {
+            if !state.no_log {
+                state.add_log(&format!("skipped unsafe tar entry: {}", name));
+            }
+            continue;
+        }
+
         if j.is_done(&name) {
             continue;
         }
 
         let sz = entry.size();
-        entry.unpack_in(out_dir)?;
-        j.mark_done(&name);
+        let unpacked = entry.unpack_in(out_dir)?;
+        if !unpacked {
+            if !state.no_log {
+                state.add_log(&format!("skipped tar entry outside destination: {}", name));
+            }
+            continue;
+        }
 
+        j.mark_done(&name);
         state.inc_bytes(sz);
         state.inc_file_count();
-        state.add_log(&format!("extracted: {}", name));
+        if !state.no_log {
+            state.add_log(&format!("extracted: {}", name));
+        }
     }
 
     j.save()?;
     if !keep && p.exists() {
-        if let Ok(meta) = fs::metadata(p) {
-            state.add_reclaimed(meta.len());
+        let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(p).is_ok() {
+            state.add_reclaimed(sz.saturating_sub(j.truncated));
         }
-        let _ = fs::remove_file(p);
     }
     Ok(())
 }
@@ -283,7 +356,12 @@ mod tests {
         }
 
         let reclaimed = state.reclaimed_bytes.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(reclaimed > 0, "No space was reclaimed during extraction");
+        assert!(
+            reclaimed > 0 && reclaimed <= total_sz,
+            "Reclaimed bytes ({}) should be > 0 and <= archive size ({})",
+            reclaimed,
+            total_sz
+        );
 
         assert!(!zip_path.exists(), "Archive file was not deleted");
 
