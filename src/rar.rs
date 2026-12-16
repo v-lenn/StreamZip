@@ -14,6 +14,8 @@ struct VolumeTracker {
     names_lower: Vec<String>,
     deleted: Vec<bool>,
     active_idx: usize,
+    first_undeleted_idx: usize,
+    pending_journal_vols: Vec<PathBuf>,
 }
 
 impl VolumeTracker {
@@ -39,6 +41,8 @@ impl VolumeTracker {
             names_lower,
             deleted,
             active_idx,
+            first_undeleted_idx: first_idx,
+            pending_journal_vols: Vec::new(),
         }
     }
 
@@ -62,18 +66,19 @@ impl VolumeTracker {
         }
     }
 
-    fn reclaim_before_active(
-        &mut self,
-        j: &mut Journal,
-        state: &ProgressState,
-        keep: bool,
-    ) -> bool {
+    fn has_pending_prior(&self, keep: bool) -> bool {
+        !keep && self.first_undeleted_idx < self.active_idx.min(self.vols.len())
+    }
+
+    fn reclaim_prior_volumes(&mut self, state: &ProgressState, keep: bool) -> bool {
         if keep {
             return false;
         }
         let mut any_deleted = false;
         let limit = self.active_idx.min(self.vols.len());
-        for idx in 0..limit {
+        let mut next_undeleted = limit;
+
+        for idx in self.first_undeleted_idx..limit {
             if self.deleted[idx] {
                 continue;
             }
@@ -83,7 +88,7 @@ impl VolumeTracker {
                 if fs::remove_file(vol).is_ok() {
                     self.deleted[idx] = true;
                     state.add_reclaimed(sz);
-                    j.add_deleted_vol(vol);
+                    self.pending_journal_vols.push(vol.clone());
                     any_deleted = true;
                     if !state.no_log {
                         let name = vol
@@ -96,12 +101,37 @@ impl VolumeTracker {
                             sz as f64 / 1_048_576.0
                         ));
                     }
+                } else if idx < next_undeleted {
+                    next_undeleted = idx;
                 }
             } else {
                 self.deleted[idx] = true;
             }
         }
+
+        self.first_undeleted_idx = next_undeleted;
         any_deleted
+    }
+
+    fn flush_journal_vols(&mut self, j: &mut Journal) -> bool {
+        if self.pending_journal_vols.is_empty() {
+            return false;
+        }
+        for vol in self.pending_journal_vols.drain(..) {
+            j.add_deleted_vol(&vol);
+        }
+        true
+    }
+
+    fn reclaim_before_active(
+        &mut self,
+        j: &mut Journal,
+        state: &ProgressState,
+        keep: bool,
+    ) -> bool {
+        let deleted_now = self.reclaim_prior_volumes(state, keep);
+        let flushed = self.flush_journal_vols(j);
+        deleted_now || flushed
     }
 
     fn reclaim_all_remaining(&mut self, j: &mut Journal, state: &ProgressState, keep: bool) {
@@ -127,10 +157,14 @@ impl VolumeTracker {
     }
 }
 
+const RECLAIM_RETRY_CHUNK_INTERVAL: u16 = 512;
+
 struct RarCallbackState {
     tracker: VolumeTracker,
     password: Option<String>,
     state: *const ProgressState,
+    keep: bool,
+    reclaim_retry_countdown: u16,
     tracking_extract: bool,
     current_entry_streamed: u64,
 }
@@ -202,6 +236,23 @@ unsafe fn str_from_ansi_ptr(ptr: *const std::os::raw::c_char) -> String {
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
+fn handle_volume_change(
+    cb: &mut RarCallbackState,
+    next_path: &str,
+    p2: unrar_sys::LPARAM,
+) -> c_int {
+    if p2 == unrar_sys::RAR_VOL_ASK {
+        return -1;
+    }
+    cb.tracker.advance_to_path_str(next_path);
+    cb.reclaim_retry_countdown = 0;
+    if cb.tracker.has_pending_prior(cb.keep) && !cb.state.is_null() {
+        let state = unsafe { &*cb.state };
+        cb.tracker.reclaim_prior_volumes(state, cb.keep);
+    }
+    1
+}
+
 extern "C" fn rar_callback(
     msg: unrar_sys::UINT,
     user_data: unrar_sys::LPARAM,
@@ -215,24 +266,27 @@ extern "C" fn rar_callback(
 
     match msg {
         unrar_sys::UCM_CHANGEVOLUMEW => {
-            if p2 == unrar_sys::RAR_VOL_ASK {
-                return -1;
-            }
             let next_path = unsafe { str_from_wide_ptr(p1 as *const unrar_sys::WCHAR, 2048) };
-            cb.tracker.advance_to_path_str(&next_path);
-            0
+            handle_volume_change(cb, &next_path, p2)
         }
         unrar_sys::UCM_CHANGEVOLUME => {
-            if p2 == unrar_sys::RAR_VOL_ASK {
-                return -1;
-            }
             let next_path = unsafe { str_from_ansi_ptr(p1 as *const std::os::raw::c_char) };
-            cb.tracker.advance_to_path_str(&next_path);
-            0
+            handle_volume_change(cb, &next_path, p2)
         }
         unrar_sys::UCM_PROCESSDATA => {
             if is_cancelled() {
                 return -1;
+            }
+            if cb.tracker.has_pending_prior(cb.keep) && !cb.state.is_null() {
+                if cb.reclaim_retry_countdown == 0 {
+                    let state = unsafe { &*cb.state };
+                    cb.tracker.reclaim_prior_volumes(state, cb.keep);
+                    if cb.tracker.has_pending_prior(cb.keep) {
+                        cb.reclaim_retry_countdown = RECLAIM_RETRY_CHUNK_INTERVAL;
+                    }
+                } else {
+                    cb.reclaim_retry_countdown -= 1;
+                }
             }
             if cb.tracking_extract && p2 > 0 {
                 let bytes = p2 as u64;
@@ -313,6 +367,7 @@ impl RarSession {
         first_idx: usize,
         password: Option<&str>,
         state: &ProgressState,
+        keep: bool,
     ) -> anyhow::Result<Self> {
         if let Some(pass) = password {
             if pass.contains('\0') {
@@ -324,6 +379,8 @@ impl RarSession {
             tracker: VolumeTracker::with_start(vols, first_idx),
             password: password.map(|s| s.to_string()),
             state: state as *const ProgressState,
+            keep,
+            reclaim_retry_countdown: 0,
             tracking_extract: false,
             current_entry_streamed: 0,
         });
@@ -537,7 +594,7 @@ pub fn extract_rar(
         }
     };
 
-    let mut session = RarSession::open(&vols[first_idx], vols, first_idx, password, state)?;
+    let mut session = RarSession::open(&vols[first_idx], vols, first_idx, password, state, keep)?;
     if first_idx > 0 && session.is_solid {
         anyhow::bail!(
             "cannot resume solid RAR after earlier volumes were reclaimed; restart from the complete archive"
@@ -593,12 +650,27 @@ pub fn extract_rar(
             continue;
         }
 
+        if first_idx > 0 && (header.flags & unrar_sys::RHDF_SPLITBEFORE) != 0 {
+            anyhow::bail!(
+                "cannot resume '{}' cleanly because it began in an earlier reclaimed volume; restart from the complete archive",
+                name
+            );
+        }
+
         let dest = out_dir.join(&clean_rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        let streamed = session.extract_entry_to(&dest)?;
+        let streamed = match session.extract_entry_to(&dest) {
+            Ok(s) => s,
+            Err(e) => {
+                session.cb_state.tracker.flush_journal_vols(j);
+                flusher.finish();
+                let _ = j.save();
+                return Err(e);
+            }
+        };
         if streamed == 0 && sz > 0 {
             state.inc_bytes(sz);
         }
@@ -701,6 +773,50 @@ mod tests {
         tracker.reclaim_all_remaining(&mut journal, &state, true);
         assert!(v1.exists() && v2.exists());
         assert_eq!(state.reclaimed_bytes.load(Ordering::Relaxed), 0);
+
+        let _ = journal.cleanup();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_volume_tracker_callback_reclaims_mid_file_and_flushes_journal() {
+        let dir = std::env::temp_dir().join("strzip_test_rar_mid_file_reclaim");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let v1 = dir.join("Pack.part01.rar");
+        let v2 = dir.join("Pack.part02.rar");
+        let v3 = dir.join("Pack.part03.rar");
+        fs::write(&v1, vec![1u8; 512]).unwrap();
+        fs::write(&v2, vec![2u8; 1024]).unwrap();
+        fs::write(&v3, vec![3u8; 256]).unwrap();
+
+        let vols = vec![v1.clone(), v2.clone(), v3.clone()];
+        let state = ProgressState::new("Pack.part01.rar".into(), "RAR".into(), 1792, true);
+        let mut journal = Journal::new(&v1).unwrap();
+        let mut tracker = VolumeTracker::new(&vols);
+
+        // Simulate UCM_CHANGEVOLUMEW firing mid-file when moving from v1 -> v2
+        assert!(!tracker.has_pending_prior(false));
+        tracker.advance_to_path_str("Pack.part02.rar");
+        assert!(tracker.has_pending_prior(false));
+        assert!(tracker.reclaim_prior_volumes(&state, false));
+        assert!(!tracker.has_pending_prior(false));
+        assert!(!v1.exists());
+        assert!(v2.exists());
+        assert_eq!(state.reclaimed_bytes.load(Ordering::Relaxed), 512);
+
+        // Simulate UCM_CHANGEVOLUMEW moving v2 -> v3, then flushing pending journal entries
+        tracker.advance_to_path_str("Pack.part03.rar");
+        assert!(tracker.reclaim_prior_volumes(&state, false));
+        assert!(!v2.exists());
+        assert!(v3.exists());
+        assert_eq!(state.reclaimed_bytes.load(Ordering::Relaxed), 1536);
+
+        assert!(tracker.flush_journal_vols(&mut journal));
+        assert!(journal.is_vol_deleted(&v1));
+        assert!(journal.is_vol_deleted(&v2));
+        assert!(!journal.is_vol_deleted(&v3));
 
         let _ = journal.cleanup();
         let _ = fs::remove_dir_all(&dir);

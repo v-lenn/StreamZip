@@ -28,8 +28,8 @@ StreamZip started as a terminal-only extractor. This update turns it into a full
 1. **Desktop App by Default (`--gui`)**: Double-clicking `strzip.exe` opens a custom-framed light desktop window with drag-and-drop support, smooth scrolling, spring-animated controls, live transfer sparklines, and a built-in plain-English **Guide, FAQ & Command Reference**.
 2. **Automated Multi-Part Downloader + Extract Pipeline**: Feed StreamZip a `.txt` list of direct links, links copied to your clipboard, or a numbered range pattern like `Pack.part{01..76}.rar`. It streams parts straight to disk in parallel, handles internet drops unattended, automatically stitches into extraction once downloads finish, and cleans up the downloaded archive parts afterward.
 3. **Resilient Background Downloading**: Downloads write to `<filename>.downloading` (zero full-file RAM buffering). If Wi-Fi drops, a connection resets, or a server throttles requests, StreamZip waits patiently with exponential backoff (`Retry-After` aware) and resumes from the exact byte via HTTP `Range` (`206 Partial Content`). Windows idle sleep is paused automatically while a job runs.
-4. **Full `.7z` & Split `.7z.001` Support**: Added a virtual concatenated multi-volume reader for `.7z` and `.7z.001` / `.7z.002` archives with per-volume tracking, pre-flight verification, and delete-as-you-go cleanup.
-5. **Safer Multi-Part RAR & NTFS ZIP Cleanup**: Multi-part `.rar` (`.part01.rar`, `.r00`) extraction deletes each finished earlier volume only after decompression advances cleanly past it. Standalone `.zip` files use Windows NTFS sparse hole-punching (`FSCTL_SET_ZERO_DATA`) to free compressed sectors immediately as each inner file is written and verified, without double-counting reclaimed space.
+4. **Full `.7z` & Split `.7z.001` Support**: Added a virtual concatenated multi-volume reader for `.7z` and `.7z.001` / `.7z.002` archives with pre-flight verification and automatic cleanup upon completion.
+5. **Safer Multi-Part RAR & NTFS ZIP Cleanup**: Multi-part `.rar` (`.part01.rar`, `.r00`) extraction deletes each finished earlier volume immediately mid-stream—even when a single large file spans dozens of parts—as soon as `unrar` moves to the next volume. Standalone `.zip` files use Windows NTFS sparse hole-punching (`FSCTL_SET_ZERO_DATA`) to free compressed sectors immediately as each inner file is written and verified, without double-counting reclaimed space.
 6. **Interactive Terminal Launcher (`--tui`) & Shared Config**: Added a keyboard-driven terminal menu alongside the live `ratatui` progress dashboard, plus a button in both interfaces to switch seamlessly between Desktop Window and Terminal View. Preferences save automatically to your user `config.json` and apply across GUI, TUI, and CLI.
 7. **Windows Explorer Right-Click Integration**: Added `install_context_menu.bat` and `uninstall_context_menu.bat` (per-user registry, no administrator prompt needed) so you can right-click archives or `.txt` URL lists straight from Windows Explorer.
 
@@ -41,8 +41,8 @@ StreamZip adapts how it reclaims disk space based on the archive format:
 
 | Format | Examples | How Space Is Saved |
 |---|---|---|
-| Multi-part RAR | `Game.part01.rar`, `Game.r00` | Deletes each earlier volume as soon as extraction moves cleanly to later parts. |
-| Split 7-Zip | `Pack.7z.001`, `Pack.7z.002` | Deletes earlier `.7z.00N` parts as reads move forward across the stream. |
+| Multi-part RAR | `Game.part01.rar`, `Game.r00` | Deletes each earlier volume mid-stream as soon as extraction moves cleanly into later parts. |
+| Split 7-Zip | `Pack.7z.001`, `Pack.7z.002` | Extracts seamlessly across `.7z.00N` parts and cleans up the source volumes once unpacking finishes. |
 | Single ZIP (Windows NTFS) | `Backup.zip` | Releases each file's compressed sectors on disk right after CRC check (`FSCTL_SET_ZERO_DATA`), then removes the empty shell at the end. |
 | Single solid RAR / 7z / Tarball | `Mod.rar`, `Archive.7z`, `Bundle.tar.gz` | Solid streams cannot safely discard front bytes mid-read; extracts normally, then deletes the source archive at the end. |
 
